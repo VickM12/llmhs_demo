@@ -1,2 +1,2 @@
-numpy
-openai
+numpy>=1.24,<3.0
+openai>=1.0.0,<2.0
