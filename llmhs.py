@@ -49,6 +49,88 @@ class ServerHello:
     nonce: str = dataclasses.field(default_factory=lambda: secrets.token_hex(16))
     anchor_policy: str = "synthetic-seed:v1"
 
+    # --- Anchor negotiation -------------------------------------------------------
+@dataclass
+class AnchorNegotiationResult:
+    anchors: List[str]
+    policy_id: str
+    seed_A_b64: str | None = None
+    seed_B_b64: str | None = None
+    mode: str = "synthetic-seed:v1"
+
+def _det_bytes(*parts: bytes) -> bytes:
+    m = hashlib.sha256()
+    for p in parts:
+        m.update(p)
+    return m.digest()
+
+def _derive_joint_seed(seedA: bytes, seedB: bytes, nonceA: str, nonceB: str) -> bytes:
+    # Order-independent mixing of seeds; bind to session nonces
+    parts = sorted([seedA, seedB], key=lambda x: x)
+    return _det_bytes(parts[0], parts[1], nonceA.encode(), nonceB.encode())
+
+def _synthetic_vocab(n: int, joint_seed: bytes) -> List[str]:
+    # Deterministic anchor phrases. For a nicer demo, swap in a fixed wordlist file.
+    rng = np.random.default_rng(int.from_bytes(_det_bytes(b"vocab", joint_seed), "big") % (2**63))
+    stems = ["anchor", "concept", "token", "vector", "phrase", "node", "seed", "glyph"]
+    mods  = ["alpha","beta","gamma","delta","theta","lambda","omega","prime","core","edge","harmonic"]
+    out = []
+    for i in range(n):
+        s = stems[rng.integers(0, len(stems))]
+        m = mods[rng.integers(0, len(mods))]
+        out.append(f"{s}:{m}:{i}")
+    return out
+
+def negotiate_anchors_synthetic(n: int, nonceA: str, nonceB: str, mac_key: bytes) -> AnchorNegotiationResult:
+    # Commit–reveal over seeds; in a real network these would be exchanged as messages.
+    seedA = secrets.token_bytes(32)
+    seedB = secrets.token_bytes(32)
+    # commitments (unused in single-process demo, but shown for completeness)
+    commitA = hmac_sha256(mac_key, b"commitA", nonceA.encode(), nonceB.encode(), seedA)
+    commitB = hmac_sha256(mac_key, b"commitB", nonceA.encode(), nonceB.encode(), seedB)
+
+    #Logging for fun
+    print("[Negotiation] Client A nonce:", nonceA)
+    print("[Negotiation] Client B nonce:", nonceB)
+
+    # These print full seeds. Fine for dev, but not for Prod.
+    # This is for DEMO purposes only
+    print("[Negotiation] Seed A (b64):", b64(seedA))
+    print("[Negotiation] Seed B (b64):", b64(seedB))
+    print("[Negotiation] Commit A (hex):", commitA[:32], "…")
+    print("[Negotiation] Commit B (hex):", commitB[:32], "…")
+
+    # reveal
+    joint = _derive_joint_seed(seedA, seedB, nonceA, nonceB)
+    print("[Negotiation] Joint seed (hex):", joint.hex()[:32], "…")
+
+    anchors = _synthetic_vocab(n, joint)
+    print(f"[Negotiation] Derived {len(anchors)} anchors, sample:", anchors[:5])
+
+    return AnchorNegotiationResult(
+        anchors=anchors,
+        policy_id="synthetic-seed:v1",
+        seed_A_b64=b64(seedA),
+        seed_B_b64=b64(seedB),
+        mode="synthetic-seed:v1",
+    )
+
+def negotiate_anchors_shared_ids(candidates_A: List[str], candidates_B: List[str], limit: int) -> AnchorNegotiationResult:
+    # Intersection by exact string; stable order by sha256 to avoid side bias
+    setA, setB = set(candidates_A), set(candidates_B)
+    inter = list(setA.intersection(setB))
+    inter.sort(key=lambda s: hashlib.sha256(s.encode("utf-8")).hexdigest())
+    anchors = inter[:limit]
+    return AnchorNegotiationResult(anchors=anchors, policy_id="shared-ids:v1", mode="shared-ids:v1")
+
+def anchors_hash(texts: List[str]) -> str:
+    h = hashlib.sha256()
+    for t in texts:
+        h.update((t+"\n").encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+
 # --- Real providers ----------------------------------------------------------
 from typing import List
 import math

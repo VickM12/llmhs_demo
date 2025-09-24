@@ -3,11 +3,9 @@ import json
 import time
 import pathlib
 import hashlib
-
-
+import secrets
 import numpy as np
 from types import SimpleNamespace
-
 from llmhs import (
     OpenAIEmbedder,
     HandshakeSession,
@@ -17,6 +15,7 @@ from llmhs import (
     translate_A_to_B,
     pca_top_d,
     orthogonal_procrustes,
+    negotiate_anchors_synthetic, anchors_hash
 )
 CACHE_DIR = pathlib.Path("out/anchor_cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,11 +176,25 @@ def main():
     modelA = OpenAIEmbedder(model="text-embedding-3-large")
     modelB = OpenAIEmbedder(model="text-embedding-3-small")
 
-    # ----- Anchors / config -----
-    anchors = load_anchors(args.anchors_file, args.anchors)  # TODO: replace with real phrases
-    policy_id = "real-phrases:v1"
+    # # ----- Anchors / config -----ORIGINAL
+    # anchors = load_anchors(args.anchors_file, args.anchors)  # TODO: replace with real phrases
+    # policy_id = "real-phrases:v1"
+    # A_name = getattr(modelA, "model", "A")
+    # B_name = getattr(modelB, "model", "B")
+
+    # ----- Anchors / config (NEGOTIATED) -----
+    policy_id = "synthetic-seed:v1"  # negotiation mode
+    anchor_count = args.anchors or 3000  # choose your default count
+
+    # Commit–reveal style negotiation (single-process demo)
+    nonceA = secrets.token_hex(16)
+    nonceB = secrets.token_hex(16)
+    nego = negotiate_anchors_synthetic(n=anchor_count, nonceA=nonceA, nonceB=nonceB, mac_key=b"demo-key")
+
+    anchors = nego.anchors  # deterministic, same for both sides
     A_name = getattr(modelA, "model", "A")
     B_name = getattr(modelB, "model", "B")
+
 
     # Discover an existing map for this config unless --rebuild
     pattern = (
@@ -201,11 +214,11 @@ def main():
                     print(f"[Map] Meta: policy={meta['policy']}, d={meta['d']}, "
                         f"anchors={meta['anchors']}, A={meta['modelA']}, B={meta['modelB']}")
                     expected = {
-                        "policy": "real-phrases:v1",
+                        "policy": policy_id,             # NEW
                         "anchors": len(anchors),
                         "modelA": A_name,
                         "modelB": B_name,
-                    }
+}
                     if any(meta[k] != v for k, v in expected.items()):
                         raise RuntimeError(f"Map/config mismatch: {meta} vs {expected}")
         except Exception as e:
@@ -247,6 +260,10 @@ def main():
                 "anchor_hash": anchors_hash(anchors),
                 "modelA": A_name,
                 "modelB": B_name,
+                "seed_A_b64": getattr(nego, "seed_A_b64", None),
+                "seed_B_b64": getattr(nego, "seed_B_b64", None),
+                "nonceA": nonceA,
+                "nonceB": nonceB,
             })
         )
         print(f"[Map] Saved {MAPFILE.name}")
