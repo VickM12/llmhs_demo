@@ -1,3 +1,4 @@
+import argparse
 import json
 import time
 import pathlib
@@ -84,6 +85,16 @@ def anchors_hash(texts):
             h.update((t+"\n").encode("utf-8"))
         return h.hexdigest()[:16]
 
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--rebuild", action="store_true",
+                   help="force map rebuild/sweep even if a cached map exists")
+    p.add_argument("--dims", type=str, default="32,48,64,96,128,192",
+                   help="comma-separated reconciled dims to sweep when rebuilding")
+    p.add_argument("--anchors", type=int, default=6000,
+                   help="number of anchors to use if rebuilding")
+    return p.parse_args()
+
 
 
 # def main():
@@ -132,70 +143,84 @@ def anchors_hash(texts):
 #         (out_dir/"session_summary.json").write_text(json.dumps(metrics,indent=2))
 
 def main():
-    out_dir = pathlib.Path("out"); out_dir.mkdir(exist_ok=True)
+    args = parse_args()
+
+    out_dir = pathlib.Path("out")
+    out_dir.mkdir(exist_ok=True)
 
     # Real embedders
     modelA = OpenAIEmbedder(model="text-embedding-3-large")
     modelB = OpenAIEmbedder(model="text-embedding-3-small")
 
-   # ----- Anchors (reuse cached embeddings; no extra API calls) -----
-    anchors = [f"anchor phrase {i}" for i in range(6000)]  # TODO: swap with real phrases
+    # ----- Anchors / config -----
+    anchors = [f"anchor phrase {i}" for i in range(args.anchors)]  # TODO: replace with real phrases
     policy_id = "real-phrases:v1"
     A_name = getattr(modelA, "model", "A")
     B_name = getattr(modelB, "model", "B")
 
-    print(f"[Anchors] Preparing {len(anchors)} anchors…")
-    XA = embed_cached(modelA, anchors, A_name)
-    XB = embed_cached(modelB, anchors, B_name)
-
-    # ----- Sweep reconciled dims -----
-    Ds = [32, 48, 64, 96, 128, 192]
-    best = None
-    results = []
-    print("[Sweep] Evaluating d across", Ds)
-
-    for d in Ds:
-        t0 = time.time()
-        art_try = learn_map_from_cached(XA, XB, d)
-        # Evaluate with your existing evaluate()
-        metrics_try = evaluate(modelA, modelB, art_try, [f"query::{i}" for i in range(200)])
-        elapsed = time.time() - t0
-        results.append((d, metrics_try["cos_after"], metrics_try["cos_before"], elapsed))
-        print(f"[Sweep] d={d:<3} AFTER={metrics_try['cos_after']:.4f} "
-            f"(BEFORE={metrics_try['cos_before']:.4f})  {elapsed:.2f}s")
-
-    # Pick best by AFTER
-    results.sort(key=lambda x: x[1], reverse=True)
-    d_best, after_best, before_best, _ = results[0]
-    print(f"[Sweep] BEST d={d_best} with AFTER={after_best:.4f} (BEFORE={before_best:.4f})")
-
-    # Learn final map at d_best and save versioned file
-    art = learn_map_from_cached(XA, XB, d_best)
-    MAPFILE = map_path_for(A_name, B_name, d_best, len(anchors), policy_id)
-    np.savez(
-        MAPFILE,
-        P_A=art.P_A, P_B=art.P_B, R=art.R, mu_A=art.mu_A, mu_B=art.mu_B,
-        meta=json.dumps({
-        "policy": policy_id,
-        "d": d_best,
-        "anchors": len(anchors),
-        "anchor_hash": anchors_hash(anchors),
-        "modelA": A_name,
-        "modelB": B_name,
-        })
+    # Discover an existing map for this config unless --rebuild
+    pattern = (
+        f"map_{A_name.replace('/','_').replace(':','_')}__"
+        f"{B_name.replace('/','_').replace(':','_')}__d*__m{len(anchors)}__{policy_id}.npz"
     )
-    print(f"[Map] Saved {MAPFILE.name}")
-    
-    sweep_report = {
-        "models": {"A": A_name, "B": B_name},
-        "policy": policy_id,
-        "anchor_count": len(anchors),
-        "anchor_hash": anchors_hash(anchors),
-        "results": [{"d": d, "after": float(a), "before": float(b), "secs": float(s)}
-                    for (d, a, b, s) in results]
-    }
-    pathlib.Path("out/sweep_results.json").write_text(json.dumps(sweep_report, indent=2))
-    print("[Sweep] Wrote out/sweep_results.json")
+    existing = list(pathlib.Path("out").glob(pattern))
+
+    if existing and not args.rebuild:
+        mapfile = max(existing, key=lambda p: p.stat().st_mtime)  # newest
+        print(f"[Map] Loading existing map: {mapfile.name}")
+        art = load_map(mapfile)
+    else:
+        # ----- Embed anchors (cached) -----
+        print(f"[Anchors] Preparing {len(anchors)} anchors…")
+        XA = embed_cached(modelA, anchors, A_name)
+        XB = embed_cached(modelB, anchors, B_name)
+
+        # ----- Sweep reconciled dims -----
+        Ds = [int(x) for x in args.dims.split(",")]
+        print("[Sweep] Evaluating d across", Ds)
+
+        results = []
+        for d in Ds:
+            t0 = time.time()
+            art_try = learn_map_from_cached(XA, XB, d)
+            metrics_try = evaluate(modelA, modelB, art_try, [f"query::{i}" for i in range(200)])
+            elapsed = time.time() - t0
+            results.append((d, metrics_try["cos_after"], metrics_try["cos_before"], elapsed))
+            print(f"[Sweep] d={d:<3} AFTER={metrics_try['cos_after']:.4f} "
+                  f"(BEFORE={metrics_try['cos_before']:.4f})  {elapsed:.2f}s")
+
+        # Pick best by AFTER and save versioned map
+        results.sort(key=lambda x: x[1], reverse=True)
+        d_best, after_best, before_best, _ = results[0]
+        print(f"[Sweep] BEST d={d_best} with AFTER={after_best:.4f} (BEFORE={before_best:.4f})")
+
+        art = learn_map_from_cached(XA, XB, d_best)
+        MAPFILE = map_path_for(A_name, B_name, d_best, len(anchors), policy_id)
+        np.savez(
+            MAPFILE,
+            P_A=art.P_A, P_B=art.P_B, R=art.R, mu_A=art.mu_A, mu_B=art.mu_B,
+            meta=json.dumps({
+                "policy": policy_id,
+                "d": d_best,
+                "anchors": len(anchors),
+                "anchor_hash": anchors_hash(anchors),
+                "modelA": A_name,
+                "modelB": B_name,
+            })
+        )
+        print(f"[Map] Saved {MAPFILE.name}")
+
+        sweep_report = {
+            "models": {"A": A_name, "B": B_name},
+            "policy": policy_id,
+            "anchor_count": len(anchors),
+            "anchor_hash": anchors_hash(anchors),
+            "results": [{"d": d, "after": float(a), "before": float(b), "secs": float(s)}
+                        for (d, a, b, s) in results]
+        }
+        pathlib.Path("out/sweep_results.json").write_text(json.dumps(sweep_report, indent=2))
+        print("[Sweep] Wrote out/sweep_results.json")
+
     # ----- Eval -----
     print("[Eval] Running evaluation on test queries…")
     metrics = evaluate(modelA, modelB, art, [f"query::{i}" for i in range(100)])
@@ -231,8 +256,7 @@ def main():
         for t, s in res["top_before"]:
             print(f"    {s: .3f}  {t}")
 
-    # save metrics
+    # Save metrics
     (out_dir / "session_summary.json").write_text(json.dumps(metrics, indent=2))
-
 
 if __name__=="__main__": main()
