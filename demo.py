@@ -1,11 +1,21 @@
-import pathlib, json
-import time, pathlib, json, numpy as np
+import json
+import time
+import pathlib
+import hashlib
+
+
+import numpy as np
 from types import SimpleNamespace
+
 from llmhs import (
     OpenAIEmbedder,
-    HandshakeSession, SyntheticModelA, SyntheticModelB,
-    evaluate, translate_A_to_B,
-    pca_top_d, orthogonal_procrustes,
+    HandshakeSession,
+    SyntheticModelA,
+    SyntheticModelB,
+    evaluate,
+    translate_A_to_B,
+    pca_top_d,
+    orthogonal_procrustes,
 )
 CACHE_DIR = pathlib.Path("out/anchor_cache")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -53,6 +63,28 @@ def load_map(path: pathlib.Path):
         nonce_A="loaded", nonce_B="loaded",
         anchor_policy="loaded"
     )
+
+def map_path_for(modelA_name: str, modelB_name: str, d: int, anchor_count: int, policy: str) -> pathlib.Path:
+    safeA = modelA_name.replace("/", "_").replace(":", "_")
+    safeB = modelB_name.replace("/", "_").replace(":", "_")
+    name = f"map_{safeA}__{safeB}__d{d}__m{anchor_count}__{policy}.npz"
+    return pathlib.Path("out") / name
+
+def learn_map_from_cached(XA, XB, d: int):
+    # Uses your existing pca_top_d & orthogonal_procrustes
+    Z_A, P_A, mu_A = pca_top_d(XA, d)
+    Z_B, P_B, mu_B = pca_top_d(XB, d)
+    R = orthogonal_procrustes(Z_A, Z_B)
+    from types import SimpleNamespace
+    return SimpleNamespace(P_A=P_A, P_B=P_B, R=R, mu_A=mu_A, mu_B=mu_B)
+
+def anchors_hash(texts):
+        h = hashlib.sha256()
+        for t in texts:
+            h.update((t+"\n").encode("utf-8"))
+        return h.hexdigest()[:16]
+
+
 
 # def main():
 #     out_dir=pathlib.Path("out"); out_dir.mkdir(exist_ok=True)
@@ -106,31 +138,64 @@ def main():
     modelA = OpenAIEmbedder(model="text-embedding-3-large")
     modelB = OpenAIEmbedder(model="text-embedding-3-small")
 
-    # ----- Map: load if available, otherwise build once -----
-    d = 96  # try 64/96/128; keep the plateau
+   # ----- Anchors (reuse cached embeddings; no extra API calls) -----
     anchors = [f"anchor phrase {i}" for i in range(6000)]  # TODO: swap with real phrases
+    policy_id = "real-phrases:v1"
+    A_name = getattr(modelA, "model", "A")
+    B_name = getattr(modelB, "model", "B")
 
-    if MAPFILE.exists():
-        print(f"[Map] Loading existing map: {MAPFILE}")
-        art = load_map(MAPFILE)
-    else:
-        print(f"[Anchors] Preparing {len(anchors)} anchors…")
+    print(f"[Anchors] Preparing {len(anchors)} anchors…")
+    XA = embed_cached(modelA, anchors, A_name)
+    XB = embed_cached(modelB, anchors, B_name)
+
+    # ----- Sweep reconciled dims -----
+    Ds = [32, 48, 64, 96, 128, 192]
+    best = None
+    results = []
+    print("[Sweep] Evaluating d across", Ds)
+
+    for d in Ds:
         t0 = time.time()
-        # cache anchor embeddings per model to avoid re-spend
-        XA = embed_cached(modelA, anchors, getattr(modelA, "model", "A"))
-        XB = embed_cached(modelB, anchors, getattr(modelB, "model", "B"))
+        art_try = learn_map_from_cached(XA, XB, d)
+        # Evaluate with your existing evaluate()
+        metrics_try = evaluate(modelA, modelB, art_try, [f"query::{i}" for i in range(200)])
+        elapsed = time.time() - t0
+        results.append((d, metrics_try["cos_after"], metrics_try["cos_before"], elapsed))
+        print(f"[Sweep] d={d:<3} AFTER={metrics_try['cos_after']:.4f} "
+            f"(BEFORE={metrics_try['cos_before']:.4f})  {elapsed:.2f}s")
 
-        # reconcile dims via PCA, then learn Procrustes map
-        Z_A, P_A, mu_A = pca_top_d(XA, d)
-        Z_B, P_B, mu_B = pca_top_d(XB, d)
-        R = orthogonal_procrustes(Z_A, Z_B)
+    # Pick best by AFTER
+    results.sort(key=lambda x: x[1], reverse=True)
+    d_best, after_best, before_best, _ = results[0]
+    print(f"[Sweep] BEST d={d_best} with AFTER={after_best:.4f} (BEFORE={before_best:.4f})")
 
-        art = SimpleNamespace(P_A=P_A, P_B=P_B, R=R, mu_A=mu_A, mu_B=mu_B,
-                              nonce_A="cached", nonce_B="cached",
-                              anchor_policy="real-phrases:v1")
-        print(f"[Anchors] Map learned in {time.time()-t0:.2f}s; saving to {MAPFILE}")
-        save_map(MAPFILE, art)
-
+    # Learn final map at d_best and save versioned file
+    art = learn_map_from_cached(XA, XB, d_best)
+    MAPFILE = map_path_for(A_name, B_name, d_best, len(anchors), policy_id)
+    np.savez(
+        MAPFILE,
+        P_A=art.P_A, P_B=art.P_B, R=art.R, mu_A=art.mu_A, mu_B=art.mu_B,
+        meta=json.dumps({
+        "policy": policy_id,
+        "d": d_best,
+        "anchors": len(anchors),
+        "anchor_hash": anchors_hash(anchors),
+        "modelA": A_name,
+        "modelB": B_name,
+        })
+    )
+    print(f"[Map] Saved {MAPFILE.name}")
+    
+    sweep_report = {
+        "models": {"A": A_name, "B": B_name},
+        "policy": policy_id,
+        "anchor_count": len(anchors),
+        "anchor_hash": anchors_hash(anchors),
+        "results": [{"d": d, "after": float(a), "before": float(b), "secs": float(s)}
+                    for (d, a, b, s) in results]
+    }
+    pathlib.Path("out/sweep_results.json").write_text(json.dumps(sweep_report, indent=2))
+    print("[Sweep] Wrote out/sweep_results.json")
     # ----- Eval -----
     print("[Eval] Running evaluation on test queries…")
     metrics = evaluate(modelA, modelB, art, [f"query::{i}" for i in range(100)])
