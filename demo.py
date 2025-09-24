@@ -93,7 +93,32 @@ def parse_args():
                    help="comma-separated reconciled dims to sweep when rebuilding")
     p.add_argument("--anchors", type=int, default=6000,
                    help="number of anchors to use if rebuilding")
+    p.add_argument("--anchors-file", type=str, default="",
+                   help="path to a txt/csv; one phrase per line (or CSV 'text' column)")
     return p.parse_args()
+
+    
+def load_anchors(path, limit):
+    import csv, os
+    if not path or not os.path.exists(path):
+        return [f"anchor phrase {i}" for i in range(limit)]
+    if path.lower().endswith(".csv"):
+        rows=[]; 
+        with open(path, newline="", encoding="utf-8") as f:
+            r=csv.DictReader(f)
+            for row in r:
+                t=(row.get("text") or row.get("title") or "").strip()
+                if t: rows.append(t)
+                if len(rows)>=limit: break
+        return rows
+    # plain txt: one per line
+    out=[]
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            s=line.strip()
+            if s: out.append(s)
+            if len(out)>=limit: break
+    return out
 
 
 
@@ -153,7 +178,7 @@ def main():
     modelB = OpenAIEmbedder(model="text-embedding-3-small")
 
     # ----- Anchors / config -----
-    anchors = [f"anchor phrase {i}" for i in range(args.anchors)]  # TODO: replace with real phrases
+    anchors = load_anchors(args.anchors_file, args.anchors)  # TODO: replace with real phrases
     policy_id = "real-phrases:v1"
     A_name = getattr(modelA, "model", "A")
     B_name = getattr(modelB, "model", "B")
@@ -169,6 +194,22 @@ def main():
         mapfile = max(existing, key=lambda p: p.stat().st_mtime)  # newest
         print(f"[Map] Loading existing map: {mapfile.name}")
         art = load_map(mapfile)
+        try:
+            with np.load(mapfile, allow_pickle=False) as z:
+                if "meta" in z.files:
+                    meta = json.loads(str(z["meta"]))
+                    print(f"[Map] Meta: policy={meta['policy']}, d={meta['d']}, "
+                        f"anchors={meta['anchors']}, A={meta['modelA']}, B={meta['modelB']}")
+                    expected = {
+                        "policy": "real-phrases:v1",
+                        "anchors": len(anchors),
+                        "modelA": A_name,
+                        "modelB": B_name,
+                    }
+                    if any(meta[k] != v for k, v in expected.items()):
+                        raise RuntimeError(f"Map/config mismatch: {meta} vs {expected}")
+        except Exception as e:
+            print(f"[Map] (no meta) {e}")
     else:
         # ----- Embed anchors (cached) -----
         print(f"[Anchors] Preparing {len(anchors)} anchors…")
@@ -209,6 +250,16 @@ def main():
             })
         )
         print(f"[Map] Saved {MAPFILE.name}")
+
+        print("[Map] Meta:",
+            json.dumps({
+                "policy": policy_id,
+                "d": d_best,
+                "anchors": len(anchors),
+                "anchor_hash": anchors_hash(anchors),
+                "modelA": A_name,
+                "modelB": B_name,
+            }, indent=2))
 
         sweep_report = {
             "models": {"A": A_name, "B": B_name},
