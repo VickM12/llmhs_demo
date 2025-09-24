@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# VSCode / IDE junk
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & checkpoints
+*.log
+*.out
+*.err
+
+# Local output
+out/
+anchor_cache/
+*.npy
+*.npz
+session_summary.json
+retrieval_summary._
