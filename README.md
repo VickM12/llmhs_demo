@@ -1,4 +1,4 @@
-# LLM Handshake Protocol — Demo (LLMHS)
+# LLM Handshake Protocol — Demo (LLMHS) Patent Pending
 
 A small, working demonstration of cross-model embedding interoperability:
 Client/Server hellos, nonce attestation, anchor negotiation, PCA reconciliation,
