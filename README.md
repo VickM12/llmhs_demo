@@ -23,20 +23,22 @@ and BEFORE/AFTER retrieval on a tiny corpus.
 
   export OPENAI_API_KEY="YOUR_KEY"
 
-Install
+## Install
 python -m venv .venv
-# Windows
-  .venv\Scripts\Activate.ps1
-# macOS/Linux
-  source .venv/bin/activate
+
+ Windows
+- .venv\Scripts\Activate.ps1
+  
+ macOS/Linux
+ - source .venv/bin/activate
+  
 pip install -r requirements.txt
 
-Run
+## Run
 
 Fast path (loads newest compatible map if present):
 
 python demo.py
-
 
 Force rebuild (re-embed anchors and sweep dimensions):
 
@@ -50,7 +52,7 @@ anchors.txt: one phrase per line (or CSV with a 'text' column)
 corpus.txt: one doc/snippet per line
 python demo.py --rebuild --anchors-file anchors.txt --index-file corpus.txt --topk 8
 
-Common flags
+## Common flags
 
 --rebuild — ignore cached maps; recompute from anchors.
 
@@ -64,7 +66,9 @@ Common flags
 
 --topk 5 — retrieval list size.
 
-What you’ll see
+--openai - use OpenAI's embedding models
+
+## What you’ll see
 
 Meta on save/load: policy, d, anchor count, model names.
 
